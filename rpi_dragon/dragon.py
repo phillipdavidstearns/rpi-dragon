@@ -10,10 +10,6 @@ from time import sleep
 import logging
 import traceback
 
-# temporary fix to exclude characters that might mess up the console output.
-# https://www.asciitable.com/
-# https://serverfault.com/questions/189520/which-characters-if-catd-will-mess-up-my-terminal-and-make-a-ton-of-noise
-
 #===========================================================================
 
 class Dragon(Thread):
@@ -23,20 +19,22 @@ class Dragon(Thread):
       chunk_size = 1024,
       print_enabled = False,
       color_enabled = False,
-      linebreak_enabled = True,
+      linebreak_enabled = False,
       audio_device_index = 0,
       sample_rate = 48000,
       sample_width = 1, # width * 8 = bit depth
-      log_aps = True,
+      log_aps = False,
       audio_only = False,
-      qty_channels = 2
+      qty_channels = None,
+      socket_poll_rate = 0.0001,
+      writer_poll_rate = 0.001
     ):
     if os.getuid() != 0:
       raise Exception('This module requires root priviledges.')
     super().__init__()
     self.daemon = True
-    self.interfaces = interfaces
-    self.qty_channels = qty_channels
+    self.qty_channels = max(min(qty_channels if qty_channels != None else len(self.interfaces), 2), 1)
+    self.interfaces = interfaces[:self.qty_channels]
     self.lock = Lock()
     self.sockets = None
     self.writer = None
@@ -53,6 +51,8 @@ class Dragon(Thread):
     self.isStopped = True
     self.isReady = False
     self.audio_only = audio_only
+    self.socket_poll_rate = socket_poll_rate
+    self.writer_poll_rate = writer_poll_rate
 
     logging.debug(f"DEVICE: {self.audio_device_index}")
     logging.debug(f"interfaces: {self.interfaces}")
@@ -145,6 +145,7 @@ class Dragon(Thread):
         self.writer.stop()
         if self.writer.color:
           sys.stdout.write('\x1b[0m')
+          sys.stdout.flush()
       except Exception as e:
         logging.error("Error stopping Writer: %s" % repr(e))
 
@@ -168,7 +169,6 @@ class Dragon(Thread):
   #----------------------------------------------------------------
 
   def get_state(self):
-
     return {
       'chunk_size' : self.chunk_size,
       'audio_device_index' : self.audio_device_index,
@@ -272,7 +272,7 @@ class Listener():
 # is what requires running the script as root.
 
 class SocketReader(Thread):
-  def __init__(self, interfaces=[], chunk=4096, log_aps=True, buffer_size_limit=16777216, max_listeners=2):
+  def __init__(self, interfaces=[], chunk=4096, log_aps=True, buffer_size_limit=16777216, max_listeners=2, poll_rate = 0.0001):
     super().__init__()
     self.daemon = True
     self.lock = Lock()
@@ -284,6 +284,7 @@ class SocketReader(Thread):
     self.log_aps = log_aps
     self.buffer_size_limit = buffer_size_limit
     self.max_listeners = max_listeners
+    self.poll_rate = poll_rate
 
     self.init_listeners(interfaces)
 
@@ -407,7 +408,7 @@ class SocketReader(Thread):
     while self.doRun:
       try:
         self.readSockets()
-        sleep(0.0001)
+        sleep(self.poll_rate)
       except Exception as e:
         logging.error('[SOCKET READER] Error executing readSockets(): %s' % repr(e))
 
@@ -428,11 +429,12 @@ class SocketReader(Thread):
 # in the initialization portion of the script when run as standalone.
 
 class Writer(Thread):
-  def __init__(self, qty_channels, chunk=4096, color=False, linebreaks=True, enabled=False):
+  def __init__(self, qty_channels, chunk=4096, color=False, linebreaks=True, enabled=False, poll_rate=0.001):
     super().__init__()
     self.lock = Lock()
     self.qty_channels = qty_channels # we need to know how many streams of data we'll be printing
     self.doRun = False
+    self.poll_rate = poll_rate
     self.color = color
     self.linebreaks = linebreaks
     self.shift = 0
@@ -440,7 +442,7 @@ class Writer(Thread):
     self.buffers = []
     self.initBuffers() # the so called printQueue
     self.chunk = chunk
-    self.excludedChars = [1,2,3,4,5,6,7,8,9,11,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,155,255]
+    self.excludedChars = [1,2,3,4,5,6,7,8,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]
     # ^ temporary fix to exclude characters that might mess up the console output.
     # https://www.asciitable.com/
     # https://serverfault.com/questions/189520/which-characters-if-catd-will-mess-up-my-terminal-and-make-a-ton-of-noise
@@ -454,9 +456,9 @@ class Writer(Thread):
   def queueForPrinting(self, queueData):
     if not self.enabled: return
 
-    if len(queueData) != len(self.buffers):
-      raise Exception("[!] len(queueData): %s != len(self.buffers): %s" % (len(queueData),len(self.buffers)))
-    for i in range(len(self.buffers)):
+    # if len(queueData) != len(self.buffers):
+      # raise Exception("[!] len(queueData): %s != len(self.buffers): %s" % (len(queueData),len(self.buffers)))
+    for i in range(len(queueData)):
       if queueData[i]:
         with self.lock:
           self.buffers[i].extend(queueData[i])
@@ -464,7 +466,7 @@ class Writer(Thread):
   def printBuffers(self):
 
     for n in range(len(self.buffers)):
-      string = ''
+      string = ""
 
       if self.chunk > len(self.buffers[n]):
         size = len(self.buffers[n])
@@ -485,12 +487,12 @@ class Writer(Thread):
           if TEST and not val in self.excludedChars:
             char = chr(val)
           if self.color: # add the ANSI escape sequence to encode the background color to value of val
-            color = (val+self.shift+256)%256 # if we want to specify some amount of color shift...
-            string += '\x1b[48;5;%sm%s' % (int(color), char)
+            color = (val + self.shift + 256) % 256 # if we want to specify some amount of color shift...
+            string += f"\x1b[48;5;{color}m{char}"
           else:
             string += char
         if self.color:
-          string += '\x1b[0m'
+          string += "\x1b[0m"
 
         sys.stdout.write(string)
         sys.stdout.flush()
@@ -541,7 +543,7 @@ class Writer(Thread):
     while self.doRun:
       try:
         self.printBuffers()
-        sleep(0.001)
+        sleep(self.poll_rate)
       except Exception as e:
         logging.error('[WRITER] Error while executing printBuffers(): %s' % repr(e))
 
