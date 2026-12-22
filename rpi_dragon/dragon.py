@@ -33,7 +33,7 @@ class Dragon(Thread):
       raise Exception('This module requires root priviledges.')
     super().__init__()
     self.daemon = True
-    self.qty_channels = max(min(qty_channels if qty_channels != None else len(self.interfaces), 2), 1)
+    self.qty_channels = max(min(qty_channels if qty_channels != None else len(interfaces), 2), 1)
     self.interfaces = interfaces[:self.qty_channels]
     self.lock = Lock()
     self.sockets = None
